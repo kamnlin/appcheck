@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<!--
+Created using JS Bin
+http://jsbin.com
+
+Copyright (c) 2026 by anonymous (http://jsbin.com/zipaguniko/1/edit)
+
+Released under the MIT license: http://jsbin.mit-license.org
+-->
+<meta name="robots" content="noindex">
+<html lang="zh-Hant-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Firebase Realtime Database 留言板（含 App Check）</title>
+</head>
+<body>
+
+    <!-- 多行文字輸入欄位 -->
+    <div>
+        <label for="messageInput">請輸入內容：</label><br>
+        <textarea id="messageInput" rows="5" cols="40" placeholder="在此輸入要儲存的文字..."></textarea>
+    </div>
+
+    <!-- 送出與重填按鈕（初始狀態皆為 disabled） -->
+    <div>
+        <button type="button" id="submitBtn" disabled>送出</button>
+        <button type="button" id="resetBtn" disabled>重填</button>
+    </div>
+
+    <!-- 狀態提示文字區域 -->
+    <p id="statusText"></p>
+
+    <hr>
+
+    <!-- 顯示儲存後資料的清單 -->
+    <div>
+        <h3>已儲存的資料清單：</h3>
+        <ul id="dataList"></ul>
+    </div>
+
+    <!-- 載入 Firebase Modular SDK (v11) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+        import { initializeAppCheck, ReCaptchaV3Provider } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app-check.js";
+        import { getDatabase, ref, push, set, onValue, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-database.js";
+
+        // =====================================================================
+        // 【設定區】請將下方假的測試標記，替換為您自己的 Firebase 與 reCAPTCHA v3 設定
+        // =====================================================================
+        const firebaseConfig = {
+            apiKey: "AIzaSyBS0WvEt7OpDHvM7RsOtGeZ63mVbSw1BHk",
+  authDomain: "test-ef5f1.firebaseapp.com",
+  databaseURL: "https://test-ef5f1-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "test-ef5f1",
+  storageBucket: "test-ef5f1.firebasestorage.app",
+  messagingSenderId: "961819414245",
+  appId: "1:961819414245:web:b14c9b260211fda112ce0c"                                   // 請替換為您的 App ID
+        };
+
+        // 請替換為您在 Google reCAPTCHA 後台申請的 v3 網站金鑰 (Site Key)
+        const RECAPTCHA_V3_SITE_KEY = "6LdGoTouAAAAANa7u-CfBMZVafs3BxO1dj2ckEWO";
+        // =====================================================================
+
+        // 取得 DOM 元素參考
+        const messageInput = document.getElementById("messageInput");
+        const submitBtn = document.getElementById("submitBtn");
+        const resetBtn = document.getElementById("resetBtn");
+        const statusText = document.getElementById("statusText");
+        const dataList = document.getElementById("dataList");
+
+        // 宣告 Firebase 資料庫實例變數
+        let db = null;
+        let messagesRef = null;
+
+        /**
+         * 更新畫面上的狀態訊息
+         * @param {string} msg - 要顯示的訊息文字
+         */
+        function setStatus(msg) {
+            statusText.textContent = msg;
+        }
+
+        /**
+         * 檢查輸入欄位內容並切換按鈕的可用狀態
+         * 規則：若無內容（或僅包含空白字元），按鈕不可點擊；有內容時才可點擊
+         */
+        function updateButtonStates() {
+            const hasContent = messageInput.value.trim().length > 0;
+            submitBtn.disabled = !hasContent;
+            resetBtn.disabled = !hasContent;
+        }
+
+        /**
+         * 初始化 Firebase 應用程式、App Check 與 Realtime Database
+         */
+        function initFirebaseServices() {
+            // 檢查是否仍為預設的假測試標記
+            if (
+                firebaseConfig.apiKey === "YOUR_API_KEY" ||
+                firebaseConfig.databaseURL.includes("YOUR_PROJECT_ID") ||
+                RECAPTCHA_V3_SITE_KEY === "YOUR_RECAPTCHA_V3_SITE_KEY"
+            ) {
+                setStatus("提醒：目前使用的是測試佔位符設定，請先在程式碼中替換為您真實的 Firebase 與 reCAPTCHA v3 金鑰才能正常連線資料庫。");
+                console.warn("尚未設定真實的 Firebase 或 reCAPTCHA v3 金鑰。");
+                return;
+            }
+
+            try {
+                // 1. 初始化 Firebase App
+                const app = initializeApp(firebaseConfig);
+
+                // 2. 初始化 Firebase App Check（使用 reCAPTCHA v3）
+                // 若在本地端開發測試，可取消下方註解並填入除錯權杖 (Debug Token)
+                // self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
+                initializeAppCheck(app, {
+                    provider: new ReCaptchaV3Provider(RECAPTCHA_V3_SITE_KEY),
+                    isTokenAutoRefreshEnabled: true
+                });
+
+                // 3. 初始化 Realtime Database 並指向 'messages' 節點
+                db = getDatabase(app);
+                messagesRef = ref(db, "messages");
+
+                // 4. 啟動即時監聽資料庫變動
+                listenToDatabaseChanges();
+                setStatus("已連線至 Firebase Realtime Database。");
+            } catch (error) {
+                console.error("Firebase 初始化失敗：", error);
+                setStatus("Firebase 初始化失敗，請檢查設定是否正確：" + error.message);
+            }
+        }
+
+        /**
+         * 使用 onValue 即時監聽 Firebase Realtime Database 資料並渲染清單
+         */
+        function listenToDatabaseChanges() {
+            if (!messagesRef) return;
+
+            onValue(
+                messagesRef,
+                (snapshot) => {
+                    // 清空現有清單
+                    dataList.innerHTML = "";
+
+                    if (!snapshot.exists()) {
+                        const emptyItem = document.createElement("li");
+                        emptyItem.textContent = "目前尚無任何儲存的資料。";
+                        dataList.appendChild(emptyItem);
+                        return;
+                    }
+
+                    // 收集所有資料項目並反轉順序，讓最新送出的資料顯示在最上方
+                    const items = [];
+                    snapshot.forEach((childSnapshot) => {
+                        items.push({
+                            key: childSnapshot.key,
+                            val: childSnapshot.val()
+                        });
+                    });
+                    items.reverse();
+
+                    // 逐筆建立 <li> 元素並使用 textContent 安全寫入文字（防止 XSS）
+                    items.forEach((item) => {
+                        const li = document.createElement("li");
+                        const content = item.val && item.val.content ? item.val.content : "";
+                        const timeStr = item.val && item.val.createdAt
+                            ? new Date(item.val.createdAt).toLocaleString("zh-TW")
+                            : "時間未記錄";
+
+                        li.textContent = `[${timeStr}] ${content}`;
+                        dataList.appendChild(li);
+                    });
+                },
+                (error) => {
+                    console.error("讀取資料庫失敗（可能是 App Check 驗證未通過或權限不足）：", error);
+                    setStatus("讀取資料失敗：" + error.message);
+                }
+            );
+        }
+
+        // 監聽輸入框的 input 事件，即時更新按鈕狀態
+        messageInput.addEventListener("input", () => {
+            updateButtonStates();
+        });
+
+        // 監聽「重填」按鈕點擊事件
+        resetBtn.addEventListener("click", () => {
+            messageInput.value = "";
+            updateButtonStates();
+            messageInput.focus();
+        });
+
+        // 監聽「送出」按鈕點擊事件
+        submitBtn.addEventListener("click", async () => {
+            const text = messageInput.value.trim();
+            if (!text) return;
+
+            if (!messagesRef) {
+                setStatus("無法送出：尚未完成真實的 Firebase 設定，請檢查程式碼頂部的設定區。");
+                return;
+            }
+
+            // 送出過程中暫時鎖定按鈕，避免重複點擊
+            submitBtn.disabled = true;
+            resetBtn.disabled = true;
+            setStatus("資料傳送中...");
+
+            try {
+                // 產生新的唯一鍵值並寫入資料與伺服器時間戳記
+                const newMessageRef = push(messagesRef);
+                await set(newMessageRef, {
+                    content: text,
+                    createdAt: serverTimestamp()
+                });
+
+                // 寫入成功後清空輸入欄位並重設按鈕狀態
+                messageInput.value = "";
+                setStatus("資料已成功儲存！");
+            } catch (error) {
+                console.error("寫入 Firebase Realtime Database 失敗：", error);
+                setStatus("儲存失敗（請確認 App Check 與資料庫規則設定）：" + error.message);
+            } finally {
+                updateButtonStates();
+            }
+        });
+
+        // 頁面載入後執行初始化
+        window.addEventListener("DOMContentLoaded", () => {
+            updateButtonStates();
+            initFirebaseServices();
+        });
+    </script>
+<script id="jsbin-javascript">
+
+alert( $( "<div>" ).css( "left", "20%" ).css( "left" ) );
+</script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"480c9d8468c44ad3bed3c74fbcc6d6f3","r":1,"spa":2}' crossorigin="anonymous"></script>
+</body>
+</html>
